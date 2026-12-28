@@ -2,6 +2,9 @@ name: Darkslide cloud build
 
 on:
   push:
+    paths:
+      - 'Darkslide.zip'
+      - '.github/workflows/build.yml'
   workflow_dispatch:
 
 permissions:
@@ -17,7 +20,10 @@ jobs:
       - name: Verify and unpack project archive
         run: |
           set -euo pipefail
-          test -s Darkslide.zip
+          if [ ! -s Darkslide.zip ]; then
+            echo 'Waiting for Darkslide.zip to be uploaded to the repository root.'
+            exit 0
+          fi
           unzip -tq Darkslide.zip
           mkdir -p source
           unzip -q Darkslide.zip -d source

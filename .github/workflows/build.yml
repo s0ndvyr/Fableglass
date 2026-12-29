@@ -1,9 +1,9 @@
-name: Darkslide cloud build
+name: Fableglass cloud build
 
 on:
   push:
     paths:
-      - 'Darkslide.zip'
+      - 'Fableglass.zip'
       - '.github/workflows/build.yml'
   workflow_dispatch:
 
@@ -12,23 +12,20 @@ permissions:
 
 jobs:
   ios:
+    if: hashFiles('Fableglass.zip') != ''
     runs-on: macos-15
     timeout-minutes: 50
     steps:
       - uses: actions/checkout@v4
 
-      - name: Verify and unpack project archive
+      - name: Verify and unpack Fableglass project archive
         run: |
           set -euo pipefail
-          if [ ! -s Darkslide.zip ]; then
-            echo 'Waiting for Darkslide.zip to be uploaded to the repository root.'
-            exit 0
-          fi
-          unzip -tq Darkslide.zip
+          unzip -tq Fableglass.zip
           mkdir -p source
-          unzip -q Darkslide.zip -d source
-          test -d source/Darkslide/Darkslide.xcodeproj
-          test -f source/Darkslide/Packages/CameraCore/Package.swift
+          unzip -q Fableglass.zip -d source
+          test -d source/Fableglass/Fableglass.xcodeproj
+          test -f source/Fableglass/Packages/CameraCore/Package.swift
 
       - name: Show Apple toolchain
         run: |
@@ -36,7 +33,7 @@ jobs:
           swift --version
 
       - name: Test platform-independent camera engine
-        working-directory: source/Darkslide
+        working-directory: source/Fableglass
         run: swift test --package-path Packages/CameraCore
 
       - name: Select available iPhone simulator
@@ -55,44 +52,44 @@ jobs:
           PY
 
       - name: Build and run iOS tests
-        working-directory: source/Darkslide
+        working-directory: source/Fableglass
         run: |
           set -o pipefail
-          xcodebuild test -project Darkslide.xcodeproj -scheme Darkslide \
+          xcodebuild test -project Fableglass.xcodeproj -scheme Fableglass \
             -destination "id=$SIM" -derivedDataPath build \
             -resultBundlePath "$GITHUB_WORKSPACE/Results.xcresult" \
             CODE_SIGNING_ALLOWED=NO | tee "$GITHUB_WORKSPACE/xcodebuild.log"
 
       - name: Capture simulator launch screenshot
         if: success()
-        working-directory: source/Darkslide
+        working-directory: source/Fableglass
         run: |
           xcrun simctl boot "$SIM" || true
           xcrun simctl bootstatus "$SIM"
-          xcrun simctl install "$SIM" build/Build/Products/Debug-iphonesimulator/Darkslide.app
+          xcrun simctl install "$SIM" build/Build/Products/Debug-iphonesimulator/Fableglass.app
           xcrun simctl launch "$SIM" com.example.darkslide
           sleep 8
           xcrun simctl io "$SIM" screenshot "$GITHUB_WORKSPACE/launch.png"
 
       - name: Build unsigned iPhone app
-        working-directory: source/Darkslide
+        working-directory: source/Fableglass
         run: |
           set -euo pipefail
-          xcodebuild build -project Darkslide.xcodeproj -scheme Darkslide \
+          xcodebuild build -project Fableglass.xcodeproj -scheme Fableglass \
             -configuration Release -destination 'generic/platform=iOS' \
             -derivedDataPath device CODE_SIGNING_ALLOWED=NO
           mkdir -p "$GITHUB_WORKSPACE/Payload"
-          cp -R device/Build/Products/Release-iphoneos/Darkslide.app "$GITHUB_WORKSPACE/Payload/"
+          cp -R device/Build/Products/Release-iphoneos/Fableglass.app "$GITHUB_WORKSPACE/Payload/"
           cd "$GITHUB_WORKSPACE"
-          zip -qry Darkslide-unsigned.ipa Payload
+          zip -qry Fableglass-unsigned.ipa Payload
 
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: darkslide-cloud-build
+          name: fableglass-build
           if-no-files-found: warn
           path: |
-            Darkslide-unsigned.ipa
+            Fableglass-unsigned.ipa
             launch.png
             xcodebuild.log
             Results.xcresult

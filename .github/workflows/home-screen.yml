@@ -64,14 +64,37 @@ jobs:
 
       - name: Look at the Home Screen
         run: |
-          for V in 18.6 26.0 26.2; do
-            SIM="$(awk -v v="$V" '$1 == v { print $2 }' "$RUNNER_TEMP/sims.txt")"
-            [ -n "$SIM" ] || continue
-            echo "===== iOS $V"
-            xcrun simctl boot "$SIM"; xcrun simctl bootstatus "$SIM" > /dev/null
-            xcodebuild test-without-building -project "$PROJECT_PATH" -scheme HomeScreen -destination "id=$SIM" \
-              -derivedDataPath "$GITHUB_WORKSPACE/build" -only-testing:DarkslideUITests/HomeScreenTests/testNewestIOS > "home-$V.log" 2>&1 || true
-            grep -E '^HOME |error:|Test Case.*(passed|failed)' "home-$V.log" || tail -30 "home-$V.log"
-            xcrun simctl spawn "$SIM" log show --last 4m --style compact --predicate 'eventMessage CONTAINS[c] "alternate" OR eventMessage CONTAINS[c] "IconAlert" OR eventMessage CONTAINS "[icon]" OR subsystem CONTAINS "LaunchServices" AND eventMessage CONTAINS[c] "icon"' 2>/dev/null | cut -c1-420 | tail -45
-            xcrun simctl shutdown "$SIM"
-          done
+          FAILED=0
+          # check <iOS version> <minutes allowed> <xcodebuild options>
+          check() {
+            local version="$1" minutes="$2" sim
+            shift 2
+            sim="$(awk -v v="$version" '$1 == v { print $2 }' "$RUNNER_TEMP/sims.txt")"
+            if [ -z "$sim" ]; then echo "No simulator with iOS $version"; return; fi
+            echo "===== iOS $version"
+            # macOS has no timeout command, and a simulator can hang while starting.
+            perl -e 'alarm shift; exec @ARGV' "$((minutes * 60))" xcodebuild test-without-building \
+              -project "$PROJECT_PATH" -scheme HomeScreen -destination "id=$sim" \
+              -derivedDataPath "$GITHUB_WORKSPACE/build" -resultBundlePath "$GITHUB_WORKSPACE/Home-$version.xcresult" \
+              "$@" > "home-$version.log" 2>&1 || FAILED=1
+            grep -E '^HOME |error:|Test Case.*(passed|failed)' "home-$version.log" || tail -30 "home-$version.log"
+            # What iOS answered to each request.
+            perl -e 'alarm 90; exec @ARGV' xcrun simctl spawn "$sim" log show --last 30m --style compact \
+              --predicate 'eventMessage BEGINSWITH "[icon]" OR eventMessage CONTAINS "LSIcon"' 2>/dev/null | cut -c1-330 | tail -40 || true
+            xcrun simctl shutdown "$sim" || true
+          }
+          ONLY=DarkslideUITests/HomeScreenTests/testNewestIOS
+          check 18.6 28 -skip-testing:"$ONLY"
+          check 26.2 7 -only-testing:"$ONLY"
+          check 26.0 7 -only-testing:"$ONLY"
+          exit "$FAILED"
+
+      - name: Upload screenshots and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: home-screen-icons
+          if-no-files-found: warn
+          path: |
+            Home-*.xcresult
+            home-*.log

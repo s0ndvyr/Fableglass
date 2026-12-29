@@ -11,7 +11,17 @@ protocol IconChanging: AnyObject {
     func setAlternateIconName(_ name: String?) async throws
 }
 
-extension UIApplication: IconChanging {}
+/// The real thing, looked up each time it's needed.
+///
+/// SwiftUI creates the app's model before iOS has created UIApplication. Until then
+/// `UIApplication.shared` is an empty reference, and one kept from that moment stays empty:
+/// it says that icons can't be changed, and ignores every request. Version 2.0 did that.
+@MainActor
+final class SystemIcons: IconChanging {
+    var supportsAlternateIcons: Bool { UIApplication.shared.supportsAlternateIcons }
+    var alternateIconName: String? { UIApplication.shared.alternateIconName }
+    func setAlternateIconName(_ name: String?) async throws { try await UIApplication.shared.setAlternateIconName(name) }
+}
 
 /// Keeps the Home Screen icon in step with the chosen world.
 ///
@@ -50,9 +60,9 @@ final class IconKeeper {
         var answer = 45.0
     }
 
-    private(set) var status = Status.matching
+    private(set) var status = Status.waiting
     /// The world whose icon is on the Home Screen now.
-    private(set) var shown: WorldID
+    private(set) var shown = WorldID.dark
 
     @ObservationIgnored private let settings: AppSettings
     @ObservationIgnored private let icons: IconChanging?
@@ -66,8 +76,7 @@ final class IconKeeper {
     init(settings: AppSettings, icons: IconChanging?, available: Set<String>? = nil, pace: Pace = Pace(),
          isInFront: @escaping @MainActor () -> Bool = { UIApplication.shared.applicationState == .active }, world: @escaping @MainActor () -> WorldID) {
         (self.settings, self.icons, self.available, self.pace, self.isInFront, self.world) = (settings, icons, available ?? Self.packaged, pace, isInFront, world)
-        shown = WorldID(iconName: icons?.alternateIconName)
-        look()
+        // Too early to ask iOS anything. The first look is when the app has opened.
     }
 
     private static let log = Logger(subsystem: Bundle.main.bundleIdentifier ?? "app", category: "icon")
@@ -129,7 +138,7 @@ final class IconKeeper {
     }
 
     /// Reads the real situation, without changing anything.
-    private func look() {
+    func look() {
         let real = WorldID(iconName: icons?.alternateIconName), next: Status
         if real != shown { shown = real }
         if icons?.supportsAlternateIcons != true { next = .unsupported }

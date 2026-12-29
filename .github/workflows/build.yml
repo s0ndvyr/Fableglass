@@ -12,7 +12,6 @@ permissions:
 
 jobs:
   ios:
-    if: hashFiles('Fableglass.zip') != ''
     runs-on: macos-15
     timeout-minutes: 50
     steps:

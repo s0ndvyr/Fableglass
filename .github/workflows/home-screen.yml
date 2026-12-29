@@ -1,0 +1,77 @@
+name: Home Screen icons
+
+# Changes worlds in simulators the way a person would, then recognises the icon on
+# the Home Screen from its pixels. Slow, so it only runs when it is asked for: by
+# hand, or by writing [home-screen] in the message of a commit with a new archive.
+on:
+  push:
+    paths:
+      - 'Fableglass.zip'
+      - 'Darkslide.zip'
+      - '.github/workflows/home-screen.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  icons:
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[home-screen]')
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unpack archive and locate project
+        run: |
+          ARCHIVE='Fableglass.zip'
+          if [ ! -s "$ARCHIVE" ]; then ARCHIVE='Darkslide.zip'; fi
+          mkdir source
+          unzip -q "$ARCHIVE" -d source
+          PROJECT="$(find "$GITHUB_WORKSPACE/source" -path '*/__MACOSX' -prune -o -type f -path '*.xcodeproj/project.pbxproj' -print)"
+          if [ "$(printf '%s' "$PROJECT" | grep -c .)" -ne 1 ]; then
+            echo "::error::Expected one Xcode project in $ARCHIVE."
+            exit 1
+          fi
+          echo "PROJECT_PATH=$(dirname "$PROJECT")" | tee -a "$GITHUB_ENV"
+          if [ -d overlay ]; then cp -Rv overlay/ "$(dirname "$(dirname "$PROJECT")")/"; fi
+
+      - name: Choose simulators
+        run: |
+          # The newest of each iOS version there is, newest first.
+          python3 - <<'PY' | tee "$RUNNER_TEMP/sims.txt"
+          import json, re, subprocess
+          groups = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"]))["devices"]
+          found = []
+          for runtime, devices in groups.items():
+              version = re.search(r"iOS-(\d+)-(\d+)", runtime)
+              phones = [d for d in devices if re.fullmatch(r"iPhone \d+", d["name"])]
+              if version and phones:
+                  found.append(((int(version[1]), int(version[2])), phones[-1]))
+          for version, phone in sorted(found, key=lambda entry: entry[0], reverse=True):
+              print(".".join(map(str, version)), phone["udid"], phone["name"])
+          PY
+
+      - name: Build
+        run: |
+          SIM="$(awk 'NR == 1 { print $2 }' "$RUNNER_TEMP/sims.txt")"
+          xcodebuild build-for-testing -project "$PROJECT_PATH" -scheme HomeScreen \
+            -destination "id=$SIM" -derivedDataPath "$GITHUB_WORKSPACE/build" > build.log 2>&1 || { grep -E 'error|FAILED' build.log; exit 1; }
+
+      - name: Look at the Home Screen
+        run: |
+          for V in 18.6 26.0 26.2; do
+            SIM="$(awk -v v="$V" '$1 == v { print $2 }' "$RUNNER_TEMP/sims.txt")"
+            [ -n "$SIM" ] || continue
+            echo "===== iOS $V"
+            xcrun simctl boot "$SIM"; xcrun simctl bootstatus "$SIM" > /dev/null
+            xcodebuild test-without-building -project "$PROJECT_PATH" -scheme HomeScreen -destination "id=$SIM" \
+              -derivedDataPath "$GITHUB_WORKSPACE/build" -only-testing:DarkslideUITests/HomeScreenTests/testNewestIOS > "home-$V.log" 2>&1 || true
+            grep -E '^HOME |error:|Test Case.*(passed|failed)' "home-$V.log" || tail -30 "home-$V.log"
+            xcrun simctl spawn "$SIM" log show --last 4m --style compact --predicate 'eventMessage CONTAINS[c] "alternate" OR eventMessage CONTAINS[c] "IconAlert" OR eventMessage CONTAINS "[icon]" OR subsystem CONTAINS "LaunchServices" AND eventMessage CONTAINS[c] "icon"' 2>/dev/null | cut -c1-420 | tail -45
+            xcrun simctl shutdown "$SIM"
+          done

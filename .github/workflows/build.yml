@@ -28,8 +28,29 @@ jobs:
           unzip -tq "$ARCHIVE"
           mkdir -p source
           unzip -q "$ARCHIVE" -d source
-          test -d source/Fableglass/Fableglass.xcodeproj
-          test -f source/Fableglass/Packages/CameraCore/Package.swift
+          PROJECT_PATH="$(find source -type d -name '*.xcodeproj' -print -quit)"
+          if [ -z "$PROJECT_PATH" ]; then
+            echo "No Xcode project found in archive. Archive root entries:"
+            unzip -Z1 "$ARCHIVE" | head -40
+            exit 1
+          fi
+          PROJECT_DIR="$(dirname "$PROJECT_PATH")"
+          PROJECT_NAME="$(basename "$PROJECT_PATH" .xcodeproj)"
+          PACKAGE_FILE="$(find "$PROJECT_DIR" -path '*/Packages/CameraCore/Package.swift' -print -quit)"
+          if [ -z "$PACKAGE_FILE" ]; then
+            echo "CameraCore Swift package not found beside Xcode project."
+            find "$PROJECT_DIR" -maxdepth 3 -type f | head -60
+            exit 1
+          fi
+          PACKAGE_DIR="$(dirname "$PACKAGE_FILE")"
+          {
+            echo "PROJECT_PATH=$PROJECT_PATH"
+            echo "PROJECT_DIR=$PROJECT_DIR"
+            echo "PROJECT_NAME=$PROJECT_NAME"
+            echo "PACKAGE_DIR=$PACKAGE_DIR"
+          } >> "$GITHUB_ENV"
+          echo "Found project: $PROJECT_PATH"
+          echo "Found package: $PACKAGE_DIR"
 
       - name: Show Apple toolchain
         run: |
@@ -37,8 +58,7 @@ jobs:
           swift --version
 
       - name: Test platform-independent camera engine
-        working-directory: source/Fableglass
-        run: swift test --package-path Packages/CameraCore
+        run: swift test --package-path "$PACKAGE_DIR"
 
       - name: Select available iPhone simulator
         run: |
@@ -66,12 +86,15 @@ jobs:
 
       - name: Capture simulator launch screenshot
         if: success()
-        working-directory: source/Fableglass
         run: |
+          cd "$PROJECT_DIR"
           xcrun simctl boot "$SIM" || true
           xcrun simctl bootstatus "$SIM"
-          xcrun simctl install "$SIM" build/Build/Products/Debug-iphonesimulator/Fableglass.app
-          xcrun simctl launch "$SIM" com.example.darkslide
+          SIM_APP="$(find build/Build/Products/Debug-iphonesimulator -maxdepth 1 -name '*.app' -type d -print -quit)"
+          test -n "$SIM_APP"
+          BUNDLE_ID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$SIM_APP/Info.plist")
+          xcrun simctl install "$SIM" "$SIM_APP"
+          xcrun simctl launch "$SIM" "$BUNDLE_ID"
           sleep 8
           xcrun simctl io "$SIM" screenshot "$GITHUB_WORKSPACE/launch.png"
 
@@ -83,7 +106,9 @@ jobs:
             -configuration Release -destination 'generic/platform=iOS' \
             -derivedDataPath device CODE_SIGNING_ALLOWED=NO
           mkdir -p "$GITHUB_WORKSPACE/Payload"
-          cp -R device/Build/Products/Release-iphoneos/Fableglass.app "$GITHUB_WORKSPACE/Payload/"
+          DEVICE_APP="$(find device/Build/Products/Release-iphoneos -maxdepth 1 -name '*.app' -type d -print -quit)"
+          test -n "$DEVICE_APP"
+          cp -R "$DEVICE_APP" "$GITHUB_WORKSPACE/Payload/"
           cd "$GITHUB_WORKSPACE"
           zip -qry Fableglass-unsigned.ipa Payload
 

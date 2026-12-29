@@ -4,6 +4,8 @@ on:
   push:
     paths:
       - 'Fableglass.zip'
+      - 'Darkslide.zip'
+      - '.github/workflows/build.yml'
   workflow_dispatch:
 
 permissions:
@@ -19,9 +21,13 @@ jobs:
       - name: Verify and unpack Fableglass project archive
         run: |
           set -euo pipefail
-          unzip -tq Fableglass.zip
+          ARCHIVE='Fableglass.zip'
+          if [ ! -s "$ARCHIVE" ] && [ -s 'Darkslide.zip' ]; then ARCHIVE='Darkslide.zip'; fi
+          test -s "$ARCHIVE"
+          echo "Building from $ARCHIVE"
+          unzip -tq "$ARCHIVE"
           mkdir -p source
-          unzip -q Fableglass.zip -d source
+          unzip -q "$ARCHIVE" -d source
           test -d source/Fableglass/Fableglass.xcodeproj
           test -f source/Fableglass/Packages/CameraCore/Package.swift
 

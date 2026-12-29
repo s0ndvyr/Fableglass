@@ -11,6 +11,23 @@ on:
 permissions:
   contents: read
 
+# Names and folders come from the archive, never from this file. The unpack and
+# scheme steps discover them and pass them on through GITHUB_ENV, which only
+# reaches LATER steps. So those two steps use plain shell variables themselves,
+# and the paths they export are absolute, so no step depends on where it starts.
+#
+#   PROJECT_PATH  the .xcodeproj
+#   PROJECT_DIR   the folder holding it
+#   PROJECT_NAME  its name without .xcodeproj
+#   PACKAGE_DIR   the CameraCore Swift package
+#   SCHEME        a scheme that xcodebuild says exists
+#   SIM           the simulator's identifier
+
+defaults:
+  run:
+    # Naming bash makes GitHub add "-e -o pipefail", so a failure before a pipe counts.
+    shell: bash
+
 jobs:
   ios:
     runs-on: macos-15
@@ -18,51 +35,76 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Verify and unpack Fableglass project archive
+      - name: Unpack archive and locate project
         run: |
-          set -euo pipefail
           ARCHIVE='Fableglass.zip'
-          if [ ! -s "$ARCHIVE" ] && [ -s 'Darkslide.zip' ]; then ARCHIVE='Darkslide.zip'; fi
-          test -s "$ARCHIVE"
+          if [ ! -s "$ARCHIVE" ]; then ARCHIVE='Darkslide.zip'; fi
+          if [ ! -s "$ARCHIVE" ]; then
+            echo "::error::Neither Fableglass.zip nor Darkslide.zip is at the root of this branch."
+            exit 1
+          fi
           echo "Building from $ARCHIVE"
           unzip -tq "$ARCHIVE"
-          mkdir -p source
+          rm -rf source
+          mkdir source
           unzip -q "$ARCHIVE" -d source
-          PROJECT_PATH="$(find source -type d -name '*.xcodeproj' -print -quit)"
-          if [ -z "$PROJECT_PATH" ]; then
-            echo "No Xcode project found in archive. Archive root entries:"
-            unzip -Z1 "$ARCHIVE" | head -40
+
+          # A ZIP made in Finder also holds a __MACOSX copy of every folder, .xcodeproj
+          # included, so only a folder with a real project file inside counts.
+          PROJECTS="$(find "$GITHUB_WORKSPACE/source" -path '*/__MACOSX' -prune -o -type f -path '*.xcodeproj/project.pbxproj' -print)"
+          COUNT="$(printf '%s' "$PROJECTS" | grep -c . || true)"
+          if [ "$COUNT" -ne 1 ]; then
+            echo "::error::Expected one Xcode project in $ARCHIVE, found $COUNT."
+            printf '%s\n' "$PROJECTS"
+            find source -maxdepth 3 | sort | head -60
             exit 1
           fi
+          PROJECT_PATH="$(dirname "$PROJECTS")"
           PROJECT_DIR="$(dirname "$PROJECT_PATH")"
           PROJECT_NAME="$(basename "$PROJECT_PATH" .xcodeproj)"
-          PACKAGE_FILE="$(find "$PROJECT_DIR" -path '*/Packages/CameraCore/Package.swift' -print -quit)"
-          if [ -z "$PACKAGE_FILE" ]; then
-            echo "CameraCore Swift package not found beside Xcode project."
-            find "$PROJECT_DIR" -maxdepth 3 -type f | head -60
+          PACKAGE_DIR="$PROJECT_DIR/Packages/CameraCore"
+          if [ ! -f "$PACKAGE_DIR/Package.swift" ]; then
+            echo "::error::No CameraCore Swift package at Packages/CameraCore beside $PROJECT_NAME.xcodeproj."
+            find "$PROJECT_DIR" -name Package.swift
             exit 1
           fi
-          PACKAGE_DIR="$(dirname "$PACKAGE_FILE")"
           {
             echo "PROJECT_PATH=$PROJECT_PATH"
             echo "PROJECT_DIR=$PROJECT_DIR"
             echo "PROJECT_NAME=$PROJECT_NAME"
             echo "PACKAGE_DIR=$PACKAGE_DIR"
-          } >> "$GITHUB_ENV"
-          echo "Found project: $PROJECT_PATH"
-          echo "Found package: $PACKAGE_DIR"
+          } | tee -a "$GITHUB_ENV"
 
       - name: Show Apple toolchain
         run: |
           xcodebuild -version
           swift --version
 
+      - name: Select build scheme
+        run: |
+          xcodebuild -list -json -project "$PROJECT_PATH" > "$RUNNER_TEMP/schemes.txt"
+          SCHEME="$(python3 - "$RUNNER_TEMP/schemes.txt" "$PROJECT_NAME" <<'PY'
+          import json, sys
+          text, wanted = open(sys.argv[1]).read(), sys.argv[2]
+          # Package messages can come before the JSON.
+          schemes = json.loads(text[text.index("{"):])["project"].get("schemes", [])
+          print("Available schemes:", schemes, file=sys.stderr)
+          if wanted in schemes:
+              print(wanted)
+          elif len(schemes) == 1:
+              print(schemes[0])
+          else:
+              sys.exit("::error::Can't tell which scheme builds the app. None is called " + wanted)
+          PY
+          )"
+          echo "SCHEME=$SCHEME" | tee -a "$GITHUB_ENV"
+
       - name: Test platform-independent camera engine
         run: swift test --package-path "$PACKAGE_DIR"
 
       - name: Select available iPhone simulator
         run: |
-          python3 - <<'PY' >> "$GITHUB_ENV"
+          python3 - <<'PY' | tee -a "$GITHUB_ENV"
           import json, subprocess
           devices = json.loads(subprocess.check_output(
               ["xcrun", "simctl", "list", "devices", "available", "-j"]
@@ -76,49 +118,84 @@ jobs:
           PY
 
       - name: Build and run iOS tests
-        working-directory: source/Fableglass
         run: |
-          set -o pipefail
-          xcodebuild test -project Fableglass.xcodeproj -scheme Fableglass \
-            -destination "id=$SIM" -derivedDataPath build \
+          xcodebuild test -project "$PROJECT_PATH" -scheme "$SCHEME" \
+            -destination "id=$SIM" -derivedDataPath "$GITHUB_WORKSPACE/build/simulator" \
             -resultBundlePath "$GITHUB_WORKSPACE/Results.xcresult" \
             CODE_SIGNING_ALLOWED=NO | tee "$GITHUB_WORKSPACE/xcodebuild.log"
 
       - name: Capture simulator launch screenshot
-        if: success()
         run: |
-          cd "$PROJECT_DIR"
+          PRODUCTS="$GITHUB_WORKSPACE/build/simulator/Build/Products/Debug-iphonesimulator"
+          SIM_APP="$(find "$PRODUCTS" -maxdepth 1 -name '*.app' -type d)"
+          if [ ! -f "$SIM_APP/Info.plist" ]; then
+            echo "::error::Expected one built app in $PRODUCTS"
+            ls -la "$PRODUCTS"
+            exit 1
+          fi
+          BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$SIM_APP/Info.plist")"
           xcrun simctl boot "$SIM" || true
           xcrun simctl bootstatus "$SIM"
-          SIM_APP="$(find build/Build/Products/Debug-iphonesimulator -maxdepth 1 -name '*.app' -type d -print -quit)"
-          test -n "$SIM_APP"
-          BUNDLE_ID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$SIM_APP/Info.plist")
           xcrun simctl install "$SIM" "$SIM_APP"
           xcrun simctl launch "$SIM" "$BUNDLE_ID"
           sleep 8
           xcrun simctl io "$SIM" screenshot "$GITHUB_WORKSPACE/launch.png"
 
       - name: Build unsigned iPhone app
-        working-directory: source/Fableglass
         run: |
-          set -euo pipefail
-          xcodebuild build -project Fableglass.xcodeproj -scheme Fableglass \
+          xcodebuild build -project "$PROJECT_PATH" -scheme "$SCHEME" \
             -configuration Release -destination 'generic/platform=iOS' \
-            -derivedDataPath device CODE_SIGNING_ALLOWED=NO
-          mkdir -p "$GITHUB_WORKSPACE/Payload"
-          DEVICE_APP="$(find device/Build/Products/Release-iphoneos -maxdepth 1 -name '*.app' -type d -print -quit)"
-          test -n "$DEVICE_APP"
-          cp -R "$DEVICE_APP" "$GITHUB_WORKSPACE/Payload/"
-          cd "$GITHUB_WORKSPACE"
-          zip -qry Fableglass-unsigned.ipa Payload
+            -derivedDataPath "$GITHUB_WORKSPACE/build/device" \
+            CODE_SIGNING_ALLOWED=NO | tee "$GITHUB_WORKSPACE/xcodebuild-device.log"
 
-      - uses: actions/upload-artifact@v4
-        if: always()
+      - name: Package and check unsigned IPA
+        run: |
+          PRODUCTS="$GITHUB_WORKSPACE/build/device/Build/Products/Release-iphoneos"
+          DEVICE_APP="$(find "$PRODUCTS" -maxdepth 1 -name '*.app' -type d)"
+          if [ ! -f "$DEVICE_APP/Info.plist" ]; then
+            echo "::error::Expected one built app in $PRODUCTS"
+            ls -la "$PRODUCTS"
+            exit 1
+          fi
+          IPA="$GITHUB_WORKSPACE/Fableglass-unsigned.ipa"
+          STAGE="$RUNNER_TEMP/ipa"
+          rm -rf "$STAGE" "$IPA"
+          mkdir -p "$STAGE/Payload"
+          cp -R "$DEVICE_APP" "$STAGE/Payload/"
+          (cd "$STAGE" && zip -qry "$IPA" Payload)
+
+          # Look inside the finished file, not at what went into it.
+          unzip -tq "$IPA"
+          rm -rf "$STAGE/check"
+          unzip -q "$IPA" -d "$STAGE/check"
+          APP="$STAGE/check/Payload/$(basename "$DEVICE_APP")"
+          show() { /usr/libexec/PlistBuddy -c "Print :$1" "$APP/Info.plist"; }
+          EXECUTABLE="$(show CFBundleExecutable)"
+          test -s "$APP/$EXECUTABLE"
+          echo "App:        $(basename "$APP")"
+          echo "Name:       $(show CFBundleDisplayName)"
+          echo "Identifier: $(show CFBundleIdentifier)"
+          echo "Version:    $(show CFBundleShortVersionString) ($(show CFBundleVersion))"
+          echo "Processor:  $(lipo -archs "$APP/$EXECUTABLE")"
+          ls -la "$IPA"
+
+      # Only runs if everything above worked, and fails if the file isn't there.
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@v4
         with:
           name: fableglass-build
+          if-no-files-found: error
+          path: Fableglass-unsigned.ipa
+
+      # Always runs. After a failure it holds whatever had been made by then.
+      - name: Upload screenshot and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fableglass-diagnostics
           if-no-files-found: warn
           path: |
-            Fableglass-unsigned.ipa
             launch.png
             xcodebuild.log
+            xcodebuild-device.log
             Results.xcresult

@@ -4,7 +4,6 @@ on:
   push:
     paths:
       - 'Fableglass.zip'
-      - '.github/workflows/build.yml'
   workflow_dispatch:
 
 permissions:

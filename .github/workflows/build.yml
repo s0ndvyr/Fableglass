@@ -7,6 +7,11 @@ on:
       - 'Darkslide.zip'
       - '.github/workflows/build.yml'
   workflow_dispatch:
+    inputs:
+      home_screen:
+        description: 'Also change worlds in a simulator and check the Home Screen icon (about 10 minutes more)'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -31,7 +36,7 @@ defaults:
 jobs:
   ios:
     runs-on: macos-15
-    timeout-minutes: 50
+    timeout-minutes: 80
     steps:
       - uses: actions/checkout@v4
 
@@ -187,6 +192,43 @@ jobs:
           if-no-files-found: error
           path: Fableglass-unsigned.ipa
 
+      # Optional, because it is slow and every other build can do without it. Asked for
+      # by the box in "Run workflow", or by [home-screen] in a commit message.
+      - name: Check icons on the simulated Home Screen
+        if: inputs.home_screen || contains(github.event.head_commit.message, '[home-screen]')
+        run: |
+          # Prints a simulator for each question: the newest iOS before 26.1, where icon
+          # changes work, and the newest of all, where simulators are known to refuse them.
+          python3 - <<'PY' > "$RUNNER_TEMP/sims.txt"
+          import json, re, subprocess
+          groups = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"]))["devices"]
+          found = []
+          for runtime, devices in groups.items():
+              version = re.search(r"iOS-(\d+)-(\d+)", runtime)
+              phones = [d for d in devices if re.fullmatch(r"iPhone \d+", d["name"])]
+              if version and phones:
+                  found.append(((int(version[1]), int(version[2])), phones[-1]))
+          found.sort(key=lambda entry: entry[0])
+          for kind, pick in (("working", [f for f in found if f[0] < (26, 1)][-1:]), ("newest", found[-1:])):
+              for version, phone in pick:
+                  print(kind, phone["udid"], "iOS", ".".join(map(str, version)), phone["name"])
+          PY
+          cat "$RUNNER_TEMP/sims.txt"
+          run() {
+            xcodebuild test -project "$PROJECT_PATH" -scheme HomeScreen \
+              -destination "id=$1" -derivedDataPath "$GITHUB_WORKSPACE/build/home" \
+              -resultBundlePath "$GITHUB_WORKSPACE/HomeScreen-$2.xcresult" "${@:3}" 2>&1 | tee "$GITHUB_WORKSPACE/home-$2.log"
+          }
+          FAILED=0
+          run "$(awk '$1 == "working" { print $2 }' "$RUNNER_TEMP/sims.txt")" working \
+            -skip-testing:DarkslideUITests/HomeScreenTests/testNewestIOS || FAILED=1
+          xcrun simctl shutdown all
+          run "$(awk '$1 == "newest" { print $2 }' "$RUNNER_TEMP/sims.txt")" newest \
+            -only-testing:DarkslideUITests/HomeScreenTests/testNewestIOS || FAILED=1
+          echo "What was on the Home Screen:"
+          grep -h '^HOME ' home-*.log || true
+          exit "$FAILED"
+
       # Always runs. After a failure it holds whatever had been made by then.
       - name: Upload screenshot and logs
         if: always()
@@ -199,3 +241,5 @@ jobs:
             xcodebuild.log
             xcodebuild-device.log
             Results.xcresult
+            HomeScreen-*.xcresult
+            home-*.log

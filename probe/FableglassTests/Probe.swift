@@ -19,6 +19,30 @@ final class Probe: XCTestCase {
         }
     }
 
+    /// The app's sheet, with one suspect changed at a time.
+    struct Variant: View {
+        let header: Int      // 0 as in the app, 1 only up to the top edge, 2 no background
+        let ground: Int      // 0 as in the app, 1 a plain colour, 2 none
+        @Environment(\.world) private var world
+        var body: some View {
+            let sheet = ScrollView {
+                VStack(alignment: .leading, spacing: 22) {
+                    ForEach(0..<8, id: \.self) { i in WorldSection(title: "Part \(i)") { Text("Everything happens on this iPhone. The app has no account, no analytics, and never sends your photos anywhere.").worldText(.sub).ink() } }
+                }.padding(16)
+            }
+            .safeAreaInset(edge: .top, spacing: 0) {
+                WorldHeader(title: "About", isCompact: true) { IconButton(symbol: "xmark", label: "Close") {} }.padding(.top, 16)
+                    .background {
+                        if header == 0 { world.backdrop.color.opacity(0.82).ignoresSafeArea() } else if header == 1 { world.backdrop.color.opacity(0.82).ignoresSafeArea(edges: .top) }
+                    }
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) { EmptyView() }
+            .presentationCornerRadius(20)
+            if ground == 0 { sheet.presentationBackground { WorldBackdrop(moves: false).overlay(world.backdrop.color.opacity(0.42)).ignoresSafeArea() } }
+            else if ground == 1 { sheet.presentationBackground(world.backdrop.color) } else { sheet }
+        }
+    }
+
     func pause(_ s: Double) async { try? await Task.sleep(nanoseconds: UInt64(s * 1e9)) }
 
     func dump(_ view: UIView, _ window: UIWindow, _ depth: Int, _ lines: inout [String]) {
@@ -87,6 +111,9 @@ final class Probe: XCTestCase {
         for id in [WorldID.dark, .light] {
             settings.world = id
             func dress(_ v: some View) -> some View { v.environment(model).environment(\.worldID, id).environment(\.savesPower, true) }
+            if id == .dark {
+                for (h, g) in [(0, 0), (1, 0), (2, 0), (0, 1), (0, 2), (1, 1)] { try await look("variant header \(h) ground \(g)", dress(Variant(header: h, ground: g))) }
+            }
             try await look("\(id) about", dress(AboutView()), full: id == .dark)
             try await look("\(id) information", dress(InfoPanel(item: items[0], source: source).presentationDetents([.medium, .large])))
             try await look("\(id) import", dress(ImportSheet(items: items, origin: { _ in .card }) {}))

@@ -11,6 +11,15 @@ on:
 permissions:
   contents: read
 
+# A newer push makes an older build pointless.
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+# Two jobs run side by side:
+#   ios      engine tests, app tests on a small iPhone, and the unsigned IPA
+#   screens  every sheet and page opened for real on a tall iPhone, with real touches
+#
 # Names and folders come from the archive, never from this file. The unpack and
 # scheme steps discover them and pass them on through GITHUB_ENV, which only
 # reaches LATER steps. So those two steps use plain shell variables themselves,
@@ -20,6 +29,7 @@ permissions:
 #   PROJECT_DIR   the folder holding it
 #   PROJECT_NAME  its name without .xcodeproj
 #   PACKAGE_DIR   the CameraCore Swift package
+#   VERSION       the app's version, which also names the IPA
 #   SCHEME        a scheme that xcodebuild says exists
 #   SIM           the simulator's identifier
 
@@ -30,8 +40,9 @@ defaults:
 
 jobs:
   ios:
+    name: Tests and IPA
     runs-on: macos-15
-    timeout-minutes: 50
+    timeout-minutes: 70
     steps:
       - uses: actions/checkout@v4
 
@@ -68,11 +79,18 @@ jobs:
             find "$PROJECT_DIR" -name Package.swift
             exit 1
           fi
+          # A different identifier would install as a separate app, without the library.
+          if ! grep -q 'PRODUCT_BUNDLE_IDENTIFIER = com.example.darkslide;' "$PROJECT_PATH/project.pbxproj"; then
+            echo "::error::The app's bundle identifier is no longer com.example.darkslide."
+            exit 1
+          fi
+          VERSION="$(grep -m1 -oE 'MARKETING_VERSION = [0-9.]+' "$PROJECT_PATH/project.pbxproj" | awk '{ print $3 }')"
           {
             echo "PROJECT_PATH=$PROJECT_PATH"
             echo "PROJECT_DIR=$PROJECT_DIR"
             echo "PROJECT_NAME=$PROJECT_NAME"
             echo "PACKAGE_DIR=$PACKAGE_DIR"
+            echo "VERSION=$VERSION"
           } | tee -a "$GITHUB_ENV"
 
       - name: Show Apple toolchain
@@ -157,7 +175,7 @@ jobs:
             ls -la "$PRODUCTS"
             exit 1
           fi
-          IPA="$GITHUB_WORKSPACE/Fableglass-unsigned.ipa"
+          IPA="$GITHUB_WORKSPACE/Fableglass-$VERSION-unsigned.ipa"
           STAGE="$RUNNER_TEMP/ipa"
           rm -rf "$STAGE" "$IPA"
           mkdir -p "$STAGE/Payload"
@@ -170,14 +188,30 @@ jobs:
           unzip -q "$IPA" -d "$STAGE/check"
           APP="$STAGE/check/Payload/$(basename "$DEVICE_APP")"
           show() { /usr/libexec/PlistBuddy -c "Print :$1" "$APP/Info.plist"; }
+          must() { if [ "$2" != "$3" ]; then echo "::error::$1 is '$2', not '$3'."; exit 1; fi; }
           EXECUTABLE="$(show CFBundleExecutable)"
           test -s "$APP/$EXECUTABLE"
+          must "The bundle identifier" "$(show CFBundleIdentifier)" com.example.darkslide
+          must "The version" "$(show CFBundleShortVersionString)" "$VERSION"
+          must "The name" "$(show CFBundleDisplayName)" Fableglass
+          must "The oldest iOS version" "$(show MinimumOSVersion)" 17.0
+          must "The processor" "$(lipo -archs "$APP/$EXECUTABLE")" arm64
+          must "The number of icons to choose from" "$(show CFBundleIcons:CFBundleAlternateIcons | grep -c 'CFBundleIconName = ')" 22
+          test -s "$APP/Assets.car"
+          test -s "$APP/PrivacyInfo.xcprivacy"
+          # An unsigned build must hold nobody's identity.
+          if find "$APP" -name embedded.mobileprovision -o -name _CodeSignature | grep .; then
+            echo "::error::The IPA holds signing files."
+            exit 1
+          fi
           echo "App:        $(basename "$APP")"
           echo "Name:       $(show CFBundleDisplayName)"
           echo "Identifier: $(show CFBundleIdentifier)"
           echo "Version:    $(show CFBundleShortVersionString) ($(show CFBundleVersion))"
           echo "Processor:  $(lipo -archs "$APP/$EXECUTABLE")"
+          echo "Needs iOS:  $(show MinimumOSVersion) or later"
           ls -la "$IPA"
+          shasum -a 256 "$IPA"
 
       # Only runs if everything above worked, and fails if the file isn't there.
       - name: Upload unsigned IPA
@@ -185,7 +219,7 @@ jobs:
         with:
           name: fableglass-build
           if-no-files-found: error
-          path: Fableglass-unsigned.ipa
+          path: Fableglass-*-unsigned.ipa
 
       # Always runs. After a failure it holds whatever had been made by then.
       - name: Upload screenshot and logs
@@ -199,3 +233,69 @@ jobs:
             xcodebuild.log
             xcodebuild-device.log
             Results.xcresult
+
+  screens:
+    name: Screens and touch
+    strategy:
+      fail-fast: false
+      matrix:
+        # The other iOS versions are checked when a commit message has [all-ios] in it.
+        include: ${{ fromJSON(contains(github.event.head_commit.message, '[all-ios]')
+          && '[{"os":"macos-15","xcode":"16.4","ios":"26-2","phone":"iPhone 17"},{"os":"macos-15","xcode":"16.4","ios":"18-6","phone":"iPhone 16"},{"os":"macos-26","xcode":"26.6","ios":"26-5","phone":"iPhone 17"}]'
+          || '[{"os":"macos-15","xcode":"16.4","ios":"26-2","phone":"iPhone 17"}]') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 80
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_${{ matrix.xcode }}.app/Contents/Developer
+      IOS: ${{ matrix.ios }}
+      PHONE: ${{ matrix.phone }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unpack archive and find a tall iPhone
+        run: |
+          ARCHIVE='Fableglass.zip'
+          if [ ! -s "$ARCHIVE" ]; then ARCHIVE='Darkslide.zip'; fi
+          unzip -q "$ARCHIVE" -d source
+          PROJECT="$(find "$GITHUB_WORKSPACE/source" -path '*/__MACOSX' -prune -o -type f -path '*.xcodeproj/project.pbxproj' -print)"
+          echo "PROJECT_PATH=$(dirname "$PROJECT")" | tee -a "$GITHUB_ENV"
+          python3 - <<'PY' | tee -a "$GITHUB_ENV"
+          import json, os, subprocess
+          groups = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"]))["devices"]
+          exact = [d for r, g in groups.items() if r.endswith("iOS-" + os.environ["IOS"]) for d in g if d["name"] == os.environ["PHONE"]]
+          # Images change over time. Any modern iPhone is better than no test.
+          other = [d for r, g in groups.items() if "iOS" in r for d in g if d["name"].startswith("iPhone 1")]
+          if not exact + other:
+              raise SystemExit("No available iPhone simulator found")
+          print("SIM=" + (exact or other[::-1])[0]["udid"])
+          PY
+
+      - name: Present every sheet in every world
+        run: |
+          xcodebuild test -project "$PROJECT_PATH" -scheme Fableglass -destination "id=$SIM" \
+            -derivedDataPath "$GITHUB_WORKSPACE/build" -resultBundlePath "$GITHUB_WORKSPACE/Presentation.xcresult" \
+            -only-testing:FableglassTests/PresentationTests -only-testing:FableglassTests/PreviewTests \
+            -only-testing:FableglassTests/IconTests > presentation.log 2>&1 || FAILED=1
+          grep -E "error:|BENCH|Test Case.*(passed|failed)|Executed|\*\* " presentation.log || tail -50 presentation.log
+          exit "${FAILED:-0}"
+
+      - name: Use every screen with real touches
+        if: success() || failure()
+        run: |
+          xcodebuild test -project "$PROJECT_PATH" -scheme FableglassUITests -destination "id=$SIM" \
+            -derivedDataPath "$GITHUB_WORKSPACE/build" -resultBundlePath "$GITHUB_WORKSPACE/Screens.xcresult" \
+            -only-testing:FableglassUITests/ScreensTests > screens.log 2>&1 || FAILED=1
+          grep -E "error:|^SCREEN|Test Case.*(passed|failed)|Executed|\*\* " screens.log || tail -50 screens.log
+          exit "${FAILED:-0}"
+
+      - name: Upload screenshots and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fableglass-screens-ios-${{ matrix.ios }}
+          if-no-files-found: warn
+          path: |
+            Presentation.xcresult
+            Screens.xcresult
+            presentation.log
+            screens.log

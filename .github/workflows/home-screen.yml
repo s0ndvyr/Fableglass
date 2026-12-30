@@ -1,7 +1,7 @@
 name: Home Screen icons
 
-# Changes worlds in simulators the way a person would, then recognises the icon on
-# the Home Screen from its pixels. Slow, so it only runs when it is asked for: by
+# Picks icons and changes worlds in simulators the way a person would, then recognises
+# the icon on the Home Screen from its pixels. Slow, so it only runs when it is asked for: by
 # hand, or by writing [home-screen] in the message of a commit with a new archive.
 on:
   push:
@@ -38,7 +38,6 @@ jobs:
             exit 1
           fi
           echo "PROJECT_PATH=$(dirname "$PROJECT")" | tee -a "$GITHUB_ENV"
-          if [ -d overlay ]; then cp -Rv overlay/ "$(dirname "$(dirname "$PROJECT")")/"; fi
 
       - name: Choose simulators
         run: |
@@ -59,7 +58,7 @@ jobs:
       - name: Build
         run: |
           SIM="$(awk 'NR == 1 { print $2 }' "$RUNNER_TEMP/sims.txt")"
-          xcodebuild build-for-testing -project "$PROJECT_PATH" -scheme HomeScreen \
+          xcodebuild build-for-testing -project "$PROJECT_PATH" -scheme FableglassUITests \
             -destination "id=$SIM" -derivedDataPath "$GITHUB_WORKSPACE/build" > build.log 2>&1 || { grep -E 'error|FAILED' build.log; exit 1; }
 
       - name: Look at the Home Screen
@@ -74,7 +73,7 @@ jobs:
             echo "===== iOS $version"
             # macOS has no timeout command, and a simulator can hang while starting.
             perl -e 'alarm shift; exec @ARGV' "$((minutes * 60))" xcodebuild test-without-building \
-              -project "$PROJECT_PATH" -scheme HomeScreen -destination "id=$sim" \
+              -project "$PROJECT_PATH" -scheme FableglassUITests -destination "id=$sim" \
               -derivedDataPath "$GITHUB_WORKSPACE/build" -resultBundlePath "$GITHUB_WORKSPACE/Home-$version.xcresult" \
               "$@" > "home-$version.log" 2>&1 || FAILED=1
             grep -E '^HOME |error:|Test Case.*(passed|failed)' "home-$version.log" || tail -30 "home-$version.log"
@@ -83,8 +82,8 @@ jobs:
               --predicate 'eventMessage BEGINSWITH "[icon]" OR eventMessage CONTAINS "LSIcon"' 2>/dev/null | cut -c1-330 | tail -40 || true
             xcrun simctl shutdown "$sim" || true
           }
-          ONLY=DarkslideUITests/HomeScreenTests/testNewestIOS
-          check 18.6 28 -skip-testing:"$ONLY"
+          ONLY=FableglassUITests/HomeScreenTests/testNewestIOS
+          check 18.6 28 -only-testing:FableglassUITests/HomeScreenTests -skip-testing:"$ONLY"
           check 26.2 7 -only-testing:"$ONLY"
           check 26.0 7 -only-testing:"$ONLY"
           exit "$FAILED"

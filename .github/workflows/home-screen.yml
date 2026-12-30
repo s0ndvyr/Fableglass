@@ -1,6 +1,6 @@
 name: Home Screen icons
 
-# Picks icons and changes worlds in simulators the way a person would, then recognises
+# Changes worlds in simulators the way a person would, then recognises
 # the icon on the Home Screen from its pixels. Slow, so it only runs when it is asked for: by
 # hand, or by writing [home-screen] in the message of a commit with a new archive.
 on:

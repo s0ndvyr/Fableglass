@@ -1,0 +1,83 @@
+name: Verify IPA
+
+# Opens a finished IPA from an earlier run and looks at what is really inside.
+# Needs no Mac, and doesn't build or change anything.
+on:
+  push:
+    paths: ['.github/verify-run.txt']
+  workflow_dispatch:
+    inputs:
+      run:
+        description: The number of the run that made the IPA
+        required: true
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch the IPA
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASKED: ${{ inputs.run }}
+        run: |
+          RUN="${ASKED:-$(cat .github/verify-run.txt)}"
+          case "$RUN" in ''|*[!0-9]*) echo "::error::No run number"; exit 1;; esac
+          echo "From run $RUN"
+          gh run view "$RUN" --json headSha,headBranch
+          gh run download "$RUN" --pattern 'fableglass-*' --dir found
+          find found -name '*.ipa' -exec ls -l {} +
+      - name: Look inside
+        run: |
+          python3 - <<'PY'
+          import glob, hashlib, plistlib, struct, sys, zipfile
+          files = glob.glob("found/**/*.ipa", recursive=True)
+          assert len(files) == 1, files
+          data = open(files[0], "rb").read()
+          z = zipfile.ZipFile(files[0])
+          assert z.testzip() is None
+          names = z.namelist()
+          root = {n.split("/")[1] for n in names if n.startswith("Payload/") and n.count("/") > 1}
+          assert root == {"Fableglass.app"}, root
+          app = "Payload/Fableglass.app/"
+          info = plistlib.loads(z.read(app + "Info.plist"))
+          binary = z.read(app + info["CFBundleExecutable"])
+          icons = info["CFBundleIcons"]["CFBundleAlternateIcons"]
+          failed = []
+          def check(what, ok, seen=""):
+              print("ok  " if ok else "FAIL", what, seen)
+              if not ok: failed.append(what)
+          check("archive is intact", True, f"{files[0]}, {len(data)} bytes, SHA-256 {hashlib.sha256(data).hexdigest()}")
+          check("bundle identifier", info["CFBundleIdentifier"] == "com.example.darkslide", info["CFBundleIdentifier"])
+          check("version", info["CFBundleShortVersionString"] == "2.2", info["CFBundleShortVersionString"])
+          check("build", info["CFBundleVersion"] == "7", info["CFBundleVersion"])
+          check("name", info["CFBundleDisplayName"] == "Fableglass")
+          check("oldest iOS", info["MinimumOSVersion"] == "17.0")
+          check("made for iPhone", info["CFBundleSupportedPlatforms"] == ["iPhoneOS"])
+          magic, cpu = struct.unpack("<II", binary[:8])
+          check("arm64 program", magic == 0xFEEDFACF and cpu == 0x0100000C)
+          check("22 icons", len(icons) == 22, " ".join(sorted(k.replace("AppIcon-", "") for k in icons)))
+          check("no signing files", not [n for n in names if "embedded.mobileprovision" in n or "_CodeSignature" in n])
+          # Swift keeps the names of types and the longer words on screen in the finished program.
+          for text in ["IconKeeper", "WorldKeeper", "IconProblem", "setAlternateIconName"]:
+              check(f"program contains {text}", text.encode() in binary)
+          for text in ["IconPicker", "Chosen separately from your world", "Icon follows the world"]:
+              check(f"program has no {text!r}", text.encode() not in binary)
+          sys.exit(bool(failed))
+          PY
+      # Only after every check above. The same file, byte for byte, under a clearer name.
+      - name: Give it a clear name
+        run: |
+          mkdir ready
+          cp "$(find found -name '*.ipa')" ready/Fableglass-2.2-build7-unsigned.ipa
+          shasum -a 256 ready/*.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Fableglass-2.2-build7-unsigned-ipa
+          if-no-files-found: error
+          path: ready/*.ipa

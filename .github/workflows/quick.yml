@@ -1,0 +1,34 @@
+name: Quick check
+
+# Runs only the named app tests, for looking at one thing without the whole suite.
+# .github/quick.txt: line 1 the archive, further lines the tests.
+on:
+  push:
+    paths: ['.github/quick.txt']
+
+permissions:
+  contents: read
+
+jobs:
+  quick:
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run the tests
+        run: |
+          ARCHIVE="$(sed -n 1p .github/quick.txt)"
+          unzip -q "$ARCHIVE" -d source
+          # Files here replace those in the archive, to try a new test on an older version.
+          if [ -d .github/overlay ]; then cp -R .github/overlay/. "$(dirname "$(dirname "$(find source -name project.pbxproj | head -1)")")/"; fi
+          PROJECT="$(dirname "$(find source -name project.pbxproj | head -1)")"
+          SIM="$(python3 -c '
+          import json, subprocess
+          groups = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"]))["devices"]
+          print([d["udid"] for r, g in groups.items() if "iOS-18" in r for d in g if d["name"].startswith("iPhone 16")][0])')"
+          ONLY=(); while read -r t; do [ -n "$t" ] && ONLY+=("-only-testing:FableglassTests/$t"); done < <(tail -n +2 .github/quick.txt)
+          set +e
+          xcodebuild test -project "$PROJECT" -scheme Fableglass -destination "id=$SIM" "${ONLY[@]}" CODE_SIGNING_ALLOWED=NO > quick.log 2>&1
+          RESULT=$?
+          grep -E "error:|NOTE|BENCH|Test Case.*(passed|failed)|Executed|\*\* " quick.log | sort -u || tail -50 quick.log
+          exit $RESULT

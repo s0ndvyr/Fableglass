@@ -16,9 +16,13 @@ concurrency:
   group: build-${{ github.ref }}
   cancel-in-progress: true
 
-# Two jobs run side by side:
-#   ios      engine tests, app tests on a small iPhone, and the unsigned IPA
+# Three jobs run side by side, so that none waits for another's Mac:
+#   ipa      the unsigned IPA, then `verify` opens the finished file on Linux
+#   tests    engine tests, and app tests on a small iPhone
 #   screens  every sheet and page opened for real on a tall iPhone, with real touches
+#
+# The IPA is made whatever the tests say, because a test that can't get a Mac says nothing
+# about the app. Whether to use it is for a person to decide, from the results beside it.
 #
 # Names and folders come from the archive, never from this file. The unpack and
 # scheme steps discover them and pass them on through GITHUB_ENV, which only
@@ -39,8 +43,170 @@ defaults:
     shell: bash
 
 jobs:
-  ios:
-    name: Tests and IPA
+  ipa:
+    name: Unsigned IPA
+    runs-on: macos-15
+    timeout-minutes: 30
+    outputs:
+      name: ${{ steps.pack.outputs.name }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unpack archive and locate project
+        run: |
+          ARCHIVE='Fableglass.zip'
+          if [ ! -s "$ARCHIVE" ]; then ARCHIVE='Darkslide.zip'; fi
+          if [ ! -s "$ARCHIVE" ]; then
+            echo "::error::Neither Fableglass.zip nor Darkslide.zip is at the root of this branch."
+            exit 1
+          fi
+          echo "Building from $ARCHIVE"
+          unzip -tq "$ARCHIVE"
+          rm -rf source
+          mkdir source
+          unzip -q "$ARCHIVE" -d source
+
+          # A ZIP made in Finder also holds a __MACOSX copy of every folder, .xcodeproj
+          # included, so only a folder with a real project file inside counts.
+          PROJECTS="$(find "$GITHUB_WORKSPACE/source" -path '*/__MACOSX' -prune -o -type f -path '*.xcodeproj/project.pbxproj' -print)"
+          COUNT="$(printf '%s' "$PROJECTS" | grep -c . || true)"
+          if [ "$COUNT" -ne 1 ]; then
+            echo "::error::Expected one Xcode project in $ARCHIVE, found $COUNT."
+            printf '%s\n' "$PROJECTS"
+            find source -maxdepth 3 | sort | head -60
+            exit 1
+          fi
+          PROJECT_PATH="$(dirname "$PROJECTS")"
+          PROJECT_DIR="$(dirname "$PROJECT_PATH")"
+          PROJECT_NAME="$(basename "$PROJECT_PATH" .xcodeproj)"
+          PACKAGE_DIR="$PROJECT_DIR/Packages/CameraCore"
+          if [ ! -f "$PACKAGE_DIR/Package.swift" ]; then
+            echo "::error::No CameraCore Swift package at Packages/CameraCore beside $PROJECT_NAME.xcodeproj."
+            find "$PROJECT_DIR" -name Package.swift
+            exit 1
+          fi
+          # A different identifier would install as a separate app, without the library.
+          if ! grep -q 'PRODUCT_BUNDLE_IDENTIFIER = com.example.darkslide;' "$PROJECT_PATH/project.pbxproj"; then
+            echo "::error::The app's bundle identifier is no longer com.example.darkslide."
+            exit 1
+          fi
+          VERSION="$(grep -m1 -oE 'MARKETING_VERSION = [0-9.]+' "$PROJECT_PATH/project.pbxproj" | awk '{ print $3 }')"
+          {
+            echo "PROJECT_PATH=$PROJECT_PATH"
+            echo "PROJECT_DIR=$PROJECT_DIR"
+            echo "PROJECT_NAME=$PROJECT_NAME"
+            echo "PACKAGE_DIR=$PACKAGE_DIR"
+            echo "VERSION=$VERSION"
+            echo "BUILD=$(grep -m1 -oE 'CURRENT_PROJECT_VERSION = [0-9]+' "$PROJECT_PATH/project.pbxproj" | awk '{ print $3 }')"
+          } | tee -a "$GITHUB_ENV"
+
+      - name: Show Apple toolchain
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: Select build scheme
+        run: |
+          xcodebuild -list -json -project "$PROJECT_PATH" > "$RUNNER_TEMP/schemes.txt"
+          SCHEME="$(python3 - "$RUNNER_TEMP/schemes.txt" "$PROJECT_NAME" <<'PY'
+          import json, sys
+          text, wanted = open(sys.argv[1]).read(), sys.argv[2]
+          # Package messages can come before the JSON.
+          schemes = json.loads(text[text.index("{"):])["project"].get("schemes", [])
+          print("Available schemes:", schemes, file=sys.stderr)
+          if wanted in schemes:
+              print(wanted)
+          elif len(schemes) == 1:
+              print(schemes[0])
+          else:
+              sys.exit("::error::Can't tell which scheme builds the app. None is called " + wanted)
+          PY
+          )"
+          echo "SCHEME=$SCHEME" | tee -a "$GITHUB_ENV"
+
+      - name: Build unsigned iPhone app
+        run: |
+          xcodebuild build -project "$PROJECT_PATH" -scheme "$SCHEME" \
+            -configuration Release -destination 'generic/platform=iOS' \
+            -derivedDataPath "$GITHUB_WORKSPACE/build/device" \
+            SOURCE_COMMIT="$GITHUB_SHA" CODE_SIGNING_ALLOWED=NO > "$GITHUB_WORKSPACE/xcodebuild-device.log" 2>&1 || { grep -E 'error|FAILED' "$GITHUB_WORKSPACE/xcodebuild-device.log"; exit 1; }
+          grep -E 'warning: |BUILD' "$GITHUB_WORKSPACE/xcodebuild-device.log" | sort -u | tail -40
+
+      - name: Package and check unsigned IPA
+        id: pack
+        run: |
+          echo "name=Fableglass-$VERSION-build$BUILD-unsigned-ipa" >> "$GITHUB_OUTPUT"
+          PRODUCTS="$GITHUB_WORKSPACE/build/device/Build/Products/Release-iphoneos"
+          DEVICE_APP="$(find "$PRODUCTS" -maxdepth 1 -name '*.app' -type d)"
+          if [ ! -f "$DEVICE_APP/Info.plist" ]; then
+            echo "::error::Expected one built app in $PRODUCTS"
+            ls -la "$PRODUCTS"
+            exit 1
+          fi
+          IPA="$GITHUB_WORKSPACE/Fableglass-$VERSION-build$BUILD-unsigned.ipa"
+          STAGE="$RUNNER_TEMP/ipa"
+          rm -rf "$STAGE" "$IPA"
+          mkdir -p "$STAGE/Payload"
+          cp -R "$DEVICE_APP" "$STAGE/Payload/"
+          (cd "$STAGE" && zip -qry "$IPA" Payload)
+
+          # Look inside the finished file, not at what went into it.
+          unzip -tq "$IPA"
+          rm -rf "$STAGE/check"
+          unzip -q "$IPA" -d "$STAGE/check"
+          APP="$STAGE/check/Payload/$(basename "$DEVICE_APP")"
+          show() { /usr/libexec/PlistBuddy -c "Print :$1" "$APP/Info.plist"; }
+          must() { if [ "$2" != "$3" ]; then echo "::error::$1 is '$2', not '$3'."; exit 1; fi; }
+          EXECUTABLE="$(show CFBundleExecutable)"
+          test -s "$APP/$EXECUTABLE"
+          must "The bundle identifier" "$(show CFBundleIdentifier)" com.example.darkslide
+          must "The version" "$(show CFBundleShortVersionString)" "$VERSION"
+          must "The name" "$(show CFBundleDisplayName)" Fableglass
+          must "The oldest iOS version" "$(show MinimumOSVersion)" 17.0
+          must "The processor" "$(lipo -archs "$APP/$EXECUTABLE")" arm64
+          must "The number of icons to choose from" "$(show CFBundleIcons:CFBundleAlternateIcons | grep -c 'CFBundleIconName = ')" 22
+          test -s "$APP/Assets.car"
+          test -s "$APP/PrivacyInfo.xcprivacy"
+          # An unsigned build must hold nobody's identity.
+          if find "$APP" -name embedded.mobileprovision -o -name _CodeSignature | grep .; then
+            echo "::error::The IPA holds signing files."
+            exit 1
+          fi
+          echo "App:        $(basename "$APP")"
+          echo "Name:       $(show CFBundleDisplayName)"
+          echo "Identifier: $(show CFBundleIdentifier)"
+          echo "Version:    $(show CFBundleShortVersionString) ($(show CFBundleVersion))"
+          echo "Processor:  $(lipo -archs "$APP/$EXECUTABLE")"
+          echo "Needs iOS:  $(show MinimumOSVersion) or later"
+          ls -la "$IPA"
+          shasum -a 256 "$IPA"
+
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.pack.outputs.name }}
+          if-no-files-found: error
+          path: Fableglass-*-unsigned.ipa
+
+
+  verify:
+    name: Verify IPA
+    needs: ipa
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.ipa.outputs.name }}
+          path: found
+      - name: Look inside the finished file
+        run: |
+          unzip -q "$([ -s Fableglass.zip ] && echo Fableglass.zip || echo Darkslide.zip)" -d source
+          python3 "$(find source -path '*/scripts/verify_ipa.py' | head -1)" found "$GITHUB_SHA"
+
+  tests:
+    name: Tests
     runs-on: macos-15
     timeout-minutes: 70
     steps:
@@ -91,6 +257,7 @@ jobs:
             echo "PROJECT_NAME=$PROJECT_NAME"
             echo "PACKAGE_DIR=$PACKAGE_DIR"
             echo "VERSION=$VERSION"
+            echo "BUILD=$(grep -m1 -oE 'CURRENT_PROJECT_VERSION = [0-9]+' "$PROJECT_PATH/project.pbxproj" | awk '{ print $3 }')"
           } | tee -a "$GITHUB_ENV"
 
       - name: Show Apple toolchain
@@ -159,68 +326,6 @@ jobs:
           sleep 8
           xcrun simctl io "$SIM" screenshot "$GITHUB_WORKSPACE/launch.png"
 
-      - name: Build unsigned iPhone app
-        run: |
-          xcodebuild build -project "$PROJECT_PATH" -scheme "$SCHEME" \
-            -configuration Release -destination 'generic/platform=iOS' \
-            -derivedDataPath "$GITHUB_WORKSPACE/build/device" \
-            CODE_SIGNING_ALLOWED=NO | tee "$GITHUB_WORKSPACE/xcodebuild-device.log"
-
-      - name: Package and check unsigned IPA
-        run: |
-          PRODUCTS="$GITHUB_WORKSPACE/build/device/Build/Products/Release-iphoneos"
-          DEVICE_APP="$(find "$PRODUCTS" -maxdepth 1 -name '*.app' -type d)"
-          if [ ! -f "$DEVICE_APP/Info.plist" ]; then
-            echo "::error::Expected one built app in $PRODUCTS"
-            ls -la "$PRODUCTS"
-            exit 1
-          fi
-          IPA="$GITHUB_WORKSPACE/Fableglass-$VERSION-unsigned.ipa"
-          STAGE="$RUNNER_TEMP/ipa"
-          rm -rf "$STAGE" "$IPA"
-          mkdir -p "$STAGE/Payload"
-          cp -R "$DEVICE_APP" "$STAGE/Payload/"
-          (cd "$STAGE" && zip -qry "$IPA" Payload)
-
-          # Look inside the finished file, not at what went into it.
-          unzip -tq "$IPA"
-          rm -rf "$STAGE/check"
-          unzip -q "$IPA" -d "$STAGE/check"
-          APP="$STAGE/check/Payload/$(basename "$DEVICE_APP")"
-          show() { /usr/libexec/PlistBuddy -c "Print :$1" "$APP/Info.plist"; }
-          must() { if [ "$2" != "$3" ]; then echo "::error::$1 is '$2', not '$3'."; exit 1; fi; }
-          EXECUTABLE="$(show CFBundleExecutable)"
-          test -s "$APP/$EXECUTABLE"
-          must "The bundle identifier" "$(show CFBundleIdentifier)" com.example.darkslide
-          must "The version" "$(show CFBundleShortVersionString)" "$VERSION"
-          must "The name" "$(show CFBundleDisplayName)" Fableglass
-          must "The oldest iOS version" "$(show MinimumOSVersion)" 17.0
-          must "The processor" "$(lipo -archs "$APP/$EXECUTABLE")" arm64
-          must "The number of icons to choose from" "$(show CFBundleIcons:CFBundleAlternateIcons | grep -c 'CFBundleIconName = ')" 22
-          test -s "$APP/Assets.car"
-          test -s "$APP/PrivacyInfo.xcprivacy"
-          # An unsigned build must hold nobody's identity.
-          if find "$APP" -name embedded.mobileprovision -o -name _CodeSignature | grep .; then
-            echo "::error::The IPA holds signing files."
-            exit 1
-          fi
-          echo "App:        $(basename "$APP")"
-          echo "Name:       $(show CFBundleDisplayName)"
-          echo "Identifier: $(show CFBundleIdentifier)"
-          echo "Version:    $(show CFBundleShortVersionString) ($(show CFBundleVersion))"
-          echo "Processor:  $(lipo -archs "$APP/$EXECUTABLE")"
-          echo "Needs iOS:  $(show MinimumOSVersion) or later"
-          ls -la "$IPA"
-          shasum -a 256 "$IPA"
-
-      # Only runs if everything above worked, and fails if the file isn't there.
-      - name: Upload unsigned IPA
-        uses: actions/upload-artifact@v4
-        with:
-          name: fableglass-build
-          if-no-files-found: error
-          path: Fableglass-*-unsigned.ipa
-
       # Always runs. After a failure it holds whatever had been made by then.
       - name: Upload screenshot and logs
         if: always()
@@ -231,7 +336,6 @@ jobs:
           path: |
             launch.png
             xcodebuild.log
-            xcodebuild-device.log
             Results.xcresult
 
   screens:

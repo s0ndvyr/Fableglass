@@ -379,7 +379,8 @@ final class WorldAppTests: XCTestCase {
             let calm = try read(window)
 
             icons.alwaysFails = .refused
-            icons.alternateIconName = id == .light ? "AppIcon-dark" : "AppIcon-light"
+            // Never Dark, which the app would then ask for by its other name, the main icon.
+            icons.alternateIconName = id == .light ? "AppIcon-aurora" : "AppIcon-light"
             model.worlds.icon.follow()
             await model.worlds.icon.finish()
             asked.append(id.iconName)

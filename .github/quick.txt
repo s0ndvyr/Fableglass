@@ -1,2 +1,4 @@
 Fableglass.zip
 AuditTests
+ThumbnailTests
+WorldAppTests/testChangingWorldsDuringAnImport

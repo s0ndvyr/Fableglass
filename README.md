@@ -2,7 +2,7 @@
 
 A native iPhone app for browsing, viewing, importing, and converting photos and videos from camera SD cards, initially designed around the Canon EOS R100. Its twenty-two visual worlds give the entire app a distinct atmosphere. Media stays on your device: no account, server, analytics, or third-party code.
 
-## Version 2.3, build 8 (release candidate)
+## Version 2.3, build 9 (release candidate)
 
 A complete audit, and a fix for icons that the app reported wrongly. See [RELEASE-2.3.md](RELEASE-2.3.md) for the IPA and the test results.
 

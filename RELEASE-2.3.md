@@ -1,3 +1,27 @@
+# Fableglass 2.3, build 9: release candidate
+
+31 December 2026. Build 8 with one change: the app no longer says anything about the Home Screen icon. Not yet run on an iPhone.
+
+| | |
+|---|---|
+| IPA made from | commit `e0af84ecfdbdd6b4fc4a80176db81e0553b31202` |
+| IPA | [Fableglass-2.3-build9-unsigned-ipa](https://github.com/s0ndvyr/Fableglass/actions/runs/52907300946/artifacts/18305993902), 19,482,475 bytes |
+| SHA-256 | `86fbf9204e8b7e85229defcea881df668ccba4bb78dc1921c227d288c34d47f8` |
+
+Why: on the owner's iPhone, iOS accepted every request but went on reporting the main icon, so the app could never confirm a change that had worked.
+
+| Focused check, iOS 18.6 simulator | Result |
+|---|---|
+| Settings in all 22 worlds, with iOS accepting and then refusing each icon | No message, and nothing moved. Two checks failed at first because of a mistake in the test, and passed once it was corrected |
+| Icon requests | 25 passed |
+| All 22 icons on the Home Screen, recognised from pixels | Passed |
+| Settings text readable in all 22 worlds | Passed |
+| Settings screens with real touches, and worlds remembered after a restart | Passed |
+| The finished IPA, on Linux | All 23 checks passed |
+| The full suite, and other iOS versions | Not repeated for this change |
+
+---
+
 # Fableglass 2.3, build 8: release candidate
 
 30 December 2026. Not yet run on an iPhone.

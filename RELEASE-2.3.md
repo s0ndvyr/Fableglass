@@ -24,7 +24,7 @@ The faults, their causes and their tests are in `docs/AUDIT-2.3.md`, inside `Fab
 | Real taps and swipes | iOS 26.2 simulator | 7 passed |
 | Icons on the Home Screen, all 22 | iOS 18.6 simulator | Passed. Recognised from pixels |
 | Y2K Cyber, Dark, Neo-Brutalism, Y2K Cyber | iOS 26.2 simulator | Passed. The simulator accepted the first and then refused, with error 35, and the app said so each time |
-| The finished IPA | Linux | All 19 checks passed |
+| The finished IPA | Linux | All 20 checks passed |
 | The screen tests on iOS 18.6 and 26.5 | | **Not run for this build** |
 | Anything on an iPhone | | **Not run** |
 

@@ -17,18 +17,27 @@ jobs:
       - uses: actions/checkout@v4
       - name: Run the tests
         run: |
-          ARCHIVE="$(sed -n 1p .github/quick.txt)"
-          unzip -q "$ARCHIVE" -d source
-          # Files here replace those in the archive, to try a new test on an older version.
-          if [ -d .github/overlay ]; then cp -R .github/overlay/. "$(dirname "$(dirname "$(find source -name project.pbxproj | head -1)")")/"; fi
-          PROJECT="$(dirname "$(find source -name project.pbxproj | head -1)")"
           SIM="$(python3 -c '
           import json, subprocess
           groups = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"]))["devices"]
           print([d["udid"] for r, g in groups.items() if "iOS-18" in r for d in g if d["name"].startswith("iPhone 16")][0])')"
           ONLY=(); while read -r t; do [ -n "$t" ] && ONLY+=("-only-testing:FableglassTests/$t"); done < <(tail -n +2 .github/quick.txt)
-          set +e
-          xcodebuild test -project "$PROJECT" -scheme Fableglass -destination "id=$SIM" "${ONLY[@]}" CODE_SIGNING_ALLOWED=NO > quick.log 2>&1
-          RESULT=$?
-          grep -E "error:|NOTE|BENCH|Test Case.*(passed|failed)|Executed|\*\* " quick.log | sort -u || tail -50 quick.log
+          # Line 1: one or more archives, tried in that order on the same Mac. "commit:Fableglass.zip" is an older one.
+          RESULT=0; N=0
+          for ARCHIVE in $(sed -n 1p .github/quick.txt); do
+            N=$((N + 1)); DIR="source-$(echo "$ARCHIVE" | tr -c 'a-zA-Z0-9\n' '-')"
+            if [ ! -d "$DIR" ]; then
+              case "$ARCHIVE" in
+                *:*) git fetch -q --depth 1 origin "${ARCHIVE%%:*}"; git show "$ARCHIVE" > old.zip; unzip -q old.zip -d "$DIR" ;;
+                *) unzip -q "$ARCHIVE" -d "$DIR"
+                   # Files here replace those in the archive, to try a new test.
+                   if [ -d .github/overlay ]; then cp -R .github/overlay/. "$(dirname "$(dirname "$(find "$DIR" -name project.pbxproj | head -1)")")/"; fi ;;
+              esac
+            fi
+            PROJECT="$(dirname "$(find "$DIR" -name project.pbxproj | head -1)")"
+            echo "===== $N: $ARCHIVE"
+            df -h / | tail -1
+            xcodebuild test -project "$PROJECT" -scheme Fableglass -destination "id=$SIM" -derivedDataPath "build-$DIR" "${ONLY[@]}" CODE_SIGNING_ALLOWED=NO > quick.log 2>&1 || RESULT=1
+            grep -E "error:|NOTE|BENCH|Test Case.*(passed|failed)|Executed|\*\* " quick.log | sort -u || tail -50 quick.log
+          done
           exit $RESULT

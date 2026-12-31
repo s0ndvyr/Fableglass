@@ -207,6 +207,8 @@ jobs:
 
   tests:
     name: Tests
+    # Left out when the message says that only the IPA is wanted, after focused checks.
+    if: ${{ !contains(github.event.head_commit.message, '[ipa-only]') }}
     runs-on: macos-15
     timeout-minutes: 70
     steps:
@@ -340,6 +342,8 @@ jobs:
 
   screens:
     name: Screens and touch
+    # Left out when the message says that only the IPA is wanted, after focused checks.
+    if: ${{ !contains(github.event.head_commit.message, '[ipa-only]') }}
     strategy:
       fail-fast: false
       matrix:

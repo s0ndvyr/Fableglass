@@ -12,7 +12,7 @@ permissions:
 jobs:
   quick:
     runs-on: macos-15
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - name: Run the tests
@@ -37,7 +37,21 @@ jobs:
             PROJECT="$(dirname "$(find "$DIR" -name project.pbxproj | head -1)")"
             echo "===== $N: $ARCHIVE"
             df -h / | tail -1
-            xcodebuild test -project "$PROJECT" -scheme Fableglass -destination "id=$SIM" -derivedDataPath "build-$DIR" "${ONLY[@]}" CODE_SIGNING_ALLOWED=NO > quick.log 2>&1 || RESULT=1
+            # Built first, so that nothing is compiling while times are taken. Then a simulator without a history.
+            xcodebuild build-for-testing -project "$PROJECT" -scheme Fableglass -destination "id=$SIM" -derivedDataPath "build-$DIR" CODE_SIGNING_ALLOWED=NO > build.log 2>&1 || { grep error: build.log | head; exit 1; }
+            xcrun simctl shutdown "$SIM" 2>/dev/null || true
+            xcrun simctl erase "$SIM"
+            if [ -f .github/sample.txt ]; then
+              # Looks at what the app is doing, a few seconds into the test.
+              ( for _ in $(seq 1 600); do PID="$(pgrep -x Fableglass | head -1)"; [ -n "$PID" ] && break; sleep 0.5; done
+                sleep "$(cat .github/sample.txt)"; sample "$PID" 5 -file "sample-$N.txt" > /dev/null 2>&1 ) &
+            fi
+            xcodebuild test-without-building -project "$PROJECT" -scheme Fableglass -destination "id=$SIM" -derivedDataPath "build-$DIR" "${ONLY[@]}" CODE_SIGNING_ALLOWED=NO > quick.log 2>&1 || RESULT=1
+            wait
+            if [ -f "sample-$N.txt" ]; then
+              echo "--- busiest functions"; sed -n '/Sort by top of stack/,/Binary Images/p' "sample-$N.txt" | head -28 | cut -c1-150
+              echo "--- the app's own code"; grep -oE "[0-9]+ [^+]*\\(in (Fableglass|Fableglass.debug.dylib)\\)" "sample-$N.txt" | sort -k1,1nr | awk '!seen[$0]++' | head -45 | cut -c1-190
+            fi
             grep -E "error:|NOTE|BENCH|Test Case.*(passed|failed)|Executed|\*\* " quick.log | sort -u || tail -50 quick.log
           done
           exit $RESULT

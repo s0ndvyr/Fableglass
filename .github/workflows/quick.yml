@@ -21,7 +21,8 @@ jobs:
           import json, subprocess
           groups = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"]))["devices"]
           print([d["udid"] for r, g in groups.items() if "iOS-18" in r for d in g if d["name"].startswith("iPhone 16")][0])')"
-          ONLY=(); while read -r t; do [ -n "$t" ] && ONLY+=("-only-testing:FableglassTests/$t"); done < <(tail -n +2 .github/quick.txt)
+          # Tests that start with "UI:" use the app from outside, with its other scheme.
+          ONLY=(); UI=(); while read -r t; do case "$t" in "") ;; UI:*) UI+=("-only-testing:FableglassUITests/${t#UI:}") ;; *) ONLY+=("-only-testing:FableglassTests/$t") ;; esac; done < <(tail -n +2 .github/quick.txt)
           # Line 1: one or more archives, tried in that order on the same Mac. "commit:Fableglass.zip" is an older one.
           RESULT=0; N=0
           for ARCHIVE in $(sed -n 1p .github/quick.txt); do
@@ -51,6 +52,10 @@ jobs:
             if [ -f "sample-$N.txt" ]; then
               echo "--- busiest functions"; sed -n '/Sort by top of stack/,/Binary Images/p' "sample-$N.txt" | head -28 | cut -c1-150
               echo "--- the app's own code"; grep -oE "[0-9]+ [^+]*\\(in (Fableglass|Fableglass.debug.dylib)\\)" "sample-$N.txt" | sort -k1,1nr | awk '!seen[$0]++' | head -45 | cut -c1-190
+            fi
+            if [ "${#UI[@]}" -gt 0 ]; then
+              xcodebuild test -project "$PROJECT" -scheme FableglassUITests -destination "id=$SIM" -derivedDataPath "build-$DIR" "${UI[@]}" CODE_SIGNING_ALLOWED=NO >> quick.log 2>&1 || RESULT=1
+              grep "^HOME" quick.log || true
             fi
             grep -E "error:|NOTE|BENCH|Test Case.*(passed|failed)|Executed|\*\* " quick.log | sort -u || tail -50 quick.log
           done
